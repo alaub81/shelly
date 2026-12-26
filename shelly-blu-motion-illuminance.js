@@ -447,7 +447,7 @@ function init() {
   // First, register to receive scan results.
   BLE.Scanner.subscribe(BLEScanCallback);
 
-  let bleScanner = BLE.Scanner.Start({
+  let bleScanner = BLE.Scanner.start({
     duration_ms: BLE.Scanner.INFINITE_SCAN,
     active: CONFIG.active
   });

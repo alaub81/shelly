@@ -105,7 +105,7 @@ var seen = {}, seen_ids = {}, last_seen_ts = {}; // nur genutzt, wenn PUBLISH_SC
 print("WS90 slim Script start");
 if (Shelly && Shelly.call) Shelly.call("Mqtt.GetStatus", null, function(r){ print("MQTT:", JSON.stringify(r)); });
 
-BLE.Scanner.Subscribe(function (ev,res){
+BLE.Scanner.subscribe(function (ev,res){
   if (ev!==BLE.Scanner.SCAN_RESULT || !res) return;
 
   var mac_nc = macNoColonLower(res.addr || res.address || "");
@@ -193,5 +193,5 @@ BLE.Scanner.Subscribe(function (ev,res){
 
 // Scan starten
 var DUR = (BLE.Scanner && BLE.Scanner.INFINITE_SCAN) ? BLE.Scanner.INFINITE_SCAN : -1;
-BLE.Scanner.Start({ duration_ms: DUR, active: ACTIVE_SCAN });
+BLE.Scanner.start({ duration_ms: DUR, active: ACTIVE_SCAN });
 print("Scanner gestartet (active="+(ACTIVE_SCAN?"true":"false")+")");

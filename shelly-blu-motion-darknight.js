@@ -368,7 +368,7 @@ function init() {
   }
   else {
     //start the scanner
-    let bleScanner = BLE.Scanner.Start({
+    let bleScanner = BLE.Scanner.start({
         duration_ms: BLE.Scanner.INFINITE_SCAN,
         active: CONFIG.active
     });
@@ -395,7 +395,7 @@ function init() {
   }
 
   //subscribe a callback to BLE scanner
-  BLE.Scanner.Subscribe(BLEScanCallback);
+  BLE.Scanner.subscribe(BLEScanCallback);
 }
 
 init();
