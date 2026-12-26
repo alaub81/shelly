@@ -18,6 +18,10 @@ let CONFIG = {
   // Which of the device output should be switched
   switchId: 0,
 
+  // Manual ON without motion: switch off after this many seconds (0 disables it).
+  // Any active motion cancels this timer and takes over until all sensors clear.
+  manualOnTimeoutSec: 180,
+
   // Saves the current lighting value, do not change
   currentIlluminance: null,
 
@@ -57,122 +61,187 @@ let CONFIG = {
 
   motionHandler: function (motion, eventData) {
     let sensorID = eventData.address || eventData.deviceID;
-
-    if (typeof CONFIG.motionStates[sensorID] === "undefined") {
-      CONFIG.motionStates[sensorID] = false;
-    }
-
-    if (motion) {
-      // Motion detected
-      if (!CONFIG.motionStates[sensorID]) {
-        CONFIG.motionStates[sensorID] = true;
-        CONFIG.activeMotionCount++;
-
-        logger(
-          [
-            "Motion detected from sensor:",
-            sensorID,
-            "Active motion count:",
-            CONFIG.activeMotionCount
-          ],
-          "Info"
-        );
-
-        // get per-sensor illuminance info
-        let luxInfo = CONFIG.illuminanceBySensor[sensorID] || null;
-        let lux = luxInfo ? luxInfo.lux : null;
-        let fresh =
-          luxInfo &&
-          luxInfo.ts !== null &&
-          (Date.now() - luxInfo.ts) <= CONFIG.illuminanceMaxAgeMs;
-
-        if (fresh && lux !== null && lux <= CONFIG.darknessThreshold) {
-          logger(
-            [
-              "Motion detected in darkness at",
-              sensorID,
-              "(",
-              lux,
-              "lux )"
-            ],
-            "Info"
-          );
-
-          // Switch ON logic: only if light is currently OFF
-          Shelly.call(
-            "Switch.GetStatus",
-            { id: CONFIG.switchId },
-            function (status) {
-              if (!status.output) {
-                Shelly.call("Switch.Set", { id: CONFIG.switchId, on: true });
-                logger("Light turned on.", "Info");
-              } else {
-                logger("Light is already on.", "Info");
-              }
-            }
-          );
-        } else {
-          logger(
-            [
-              "Motion detected at",
-              sensorID,
-              "but ignored due to sufficient or unknown light (lux=",
-              lux,
-              ", fresh=",
-              !!fresh,
-              ")"
-            ],
-            "Info"
-          );
-        }
-      }
-    } else {
-      // No motion detected anymore
-      if (CONFIG.motionStates[sensorID]) {
-        CONFIG.motionStates[sensorID] = false;
-        CONFIG.activeMotionCount = Math.max(
-          0,
-          CONFIG.activeMotionCount - 1
-        );
-
-        logger(
-          [
-            "Motion ended from sensor:",
-            sensorID,
-            "Active motion count:",
-            CONFIG.activeMotionCount
-          ],
-          "Info"
-        );
-
-        // Switch off the light if no more movement is detected by any sensor
-        if (CONFIG.activeMotionCount === 0) {
-          Shelly.call(
-            "Switch.GetStatus",
-            { id: CONFIG.switchId },
-            function (status) {
-              if (status.output) {
-                Shelly.call("Switch.Set", { id: CONFIG.switchId, on: false });
-                logger(
-                  "No motion detected from any sensor, light turned off.",
-                  "Info"
-                );
-              } else {
-                logger(
-                  "No motion detected from any sensor, but light is already off.",
-                  "Info"
-                );
-              }
-            }
-          );
-        }
-      }
-    }
-
-    logger(["Active motion count:", CONFIG.activeMotionCount], "Info");
+    let info = CONFIG.illuminanceBySensor[sensorID];
+    let allowed = !!info && Date.now() - info.ts <= CONFIG.illuminanceMaxAgeMs &&
+      info.lux <= CONFIG.darknessThreshold;
+    handleMotion(motion, eventData, allowed);
   },
 };
 /******************* STOP CHANGE HERE *******************/
+
+// Keep this controller identical in the three standalone relay scripts.
+// A physical switch must already control this relay through Shelly's input mode.
+let motionControl = {
+  blocked: false,
+  manualOn: false,
+  manualTimer: null,
+  manualTimerGeneration: 0,
+  automaticOn: false,
+  wantOn: false,
+  pending: false,
+  expectedChanges: [],
+  revision: 0,
+  scriptSource: "script:" + Shelly.getCurrentScriptId()
+};
+
+function cancelManualOnTimer() {
+  motionControl.manualTimerGeneration++;
+  if (motionControl.manualTimer !== null) {
+    Timer.clear(motionControl.manualTimer);
+    motionControl.manualTimer = null;
+  }
+}
+
+function startManualOnTimer() {
+  cancelManualOnTimer();
+  if (CONFIG.manualOnTimeoutSec === 0) return;
+  let generation = motionControl.manualTimerGeneration;
+  motionControl.manualTimer = Timer.set(CONFIG.manualOnTimeoutSec * 1000, false, function () {
+    // Ignore a timeout already queued when the timer was cancelled/replaced.
+    if (generation !== motionControl.manualTimerGeneration || !motionControl.manualOn) return;
+    motionControl.manualTimer = null;
+    motionControl.manualOn = false;
+    motionControl.wantOn = CONFIG.activeMotionCount > 0;
+    motionControl.automaticOn = true;
+    logger("Manual ON timeout expired without motion", "Info");
+    reconcileMotionLight();
+  });
+}
+
+function takeOverManualLight() {
+  cancelManualOnTimer();
+  motionControl.manualOn = false;
+  motionControl.automaticOn = true;
+  motionControl.wantOn = true;
+}
+
+function isMotionCommand(source, output) {
+  if (source === motionControl.scriptSource) return true;
+  if (source !== "script" && typeof source === "string" && source !== "") return false;
+  for (let i = 0; i < motionControl.expectedChanges.length; i++) {
+    if (motionControl.expectedChanges[i].on === output) return true;
+  }
+  return false;
+}
+
+function forgetMotionChange(change) {
+  let index = motionControl.expectedChanges.indexOf(change);
+  if (index >= 0) motionControl.expectedChanges.splice(index, 1);
+}
+
+function motionSwitchStatus(event) {
+  if (event.component !== "switch:" + CONFIG.switchId || !event.delta) return;
+  let delta = event.delta;
+  if (typeof delta.output !== "boolean" && typeof delta.source !== "string") return;
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  let output = typeof delta.output === "boolean" ? delta.output : status && status.output;
+  if (typeof output !== "boolean") return;
+  let source = typeof delta.source === "string" ? delta.source : status && status.source;
+
+  if (isMotionCommand(source, output)) {
+    // Notifications may arrive after an RPC callback already queued the opposite state.
+    for (let i = 0; i < motionControl.expectedChanges.length; i++) {
+      if (motionControl.expectedChanges[i].on === output) {
+        motionControl.expectedChanges.splice(i, 1);
+        break;
+      }
+    }
+    // A queued ON can arrive after manual OFF. Reconcile it with the lock.
+    motionControl.automaticOn = output;
+    reconcileMotionLight();
+    return;
+  }
+
+  // Also recognise source-only changes: manually taking over an already lit relay.
+  motionControl.revision++;
+  cancelManualOnTimer();
+  motionControl.manualOn = output && CONFIG.activeMotionCount === 0;
+  motionControl.automaticOn = output;
+  motionControl.wantOn = output && CONFIG.activeMotionCount > 0;
+  if (motionControl.manualOn) startManualOnTimer();
+  motionControl.blocked = !output && CONFIG.activeMotionCount > 0;
+  logger(["External light change:", output, "Motion blocked:", motionControl.blocked], "Info");
+}
+
+function reconcileMotionLight() {
+  if (motionControl.pending) return;
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  if (!status || typeof status.output !== "boolean") {
+    logger("Cannot read relay status", "Error");
+    return;
+  }
+  let on = motionControl.manualOn ||
+    (motionControl.wantOn && !motionControl.blocked && CONFIG.activeMotionCount > 0);
+  if (on === status.output) return;
+  // Only switch off light managed by this controller (manual or automatic ON).
+  if (!on && !motionControl.automaticOn) return;
+
+  let revision = motionControl.revision;
+  let ownedBefore = motionControl.automaticOn;
+  motionControl.pending = true;
+  let change = { on: on };
+  motionControl.expectedChanges.push(change);
+  // Bound memory if a firmware suppresses notifications for unchanged outputs.
+  if (motionControl.expectedChanges.length > 8) motionControl.expectedChanges.shift();
+  motionControl.automaticOn = on;
+  Shelly.call("Switch.Set", { id: CONFIG.switchId, on: on }, function (result, code, message) {
+    motionControl.pending = false;
+    if (code !== 0) {
+      forgetMotionChange(change);
+      if (revision === motionControl.revision) motionControl.automaticOn = ownedBefore;
+      logger(["Switch.Set failed:", code, message], "Error");
+      return;
+    }
+    // Sensor/manual state may have changed while the command was in flight.
+    let current = Shelly.getComponentStatus("switch", CONFIG.switchId);
+    if (current && isMotionCommand(current.source, current.output)) {
+      motionControl.automaticOn = current.output;
+    }
+    reconcileMotionLight();
+  });
+}
+
+function handleMotion(motion, eventData, canTurnOn) {
+  let sensorID = eventData.address || eventData.deviceID;
+  if (typeof sensorID !== "string") return;
+  sensorID = sensorID.toLowerCase();
+  let previous = CONFIG.motionStates[sensorID] === true;
+  CONFIG.motionStates[sensorID] = motion;
+  if (previous === motion) return;
+  CONFIG.activeMotionCount += motion ? 1 : -1;
+  // Manual ON bypasses brightness/night restrictions for this motion cycle.
+  if (motion && motionControl.manualOn) takeOverManualLight();
+
+  if (CONFIG.activeMotionCount === 0) {
+    motionControl.blocked = false;
+    motionControl.wantOn = false;
+  } else if (motion && !motionControl.blocked && canTurnOn) {
+    motionControl.wantOn = true;
+  }
+  logger(["Motion:", sensorID, motion, "Active:", CONFIG.activeMotionCount,
+    "Blocked:", motionControl.blocked], "Info");
+  reconcileMotionLight();
+}
+
+function initMotionControl() {
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  if (!status || typeof status.output !== "boolean") {
+    console.log("Error: Configured switch does not exist");
+    return false;
+  }
+  if (typeof CONFIG.manualOnTimeoutSec !== "number" ||
+      !(CONFIG.manualOnTimeoutSec >= 0 && CONFIG.manualOnTimeoutSec * 1000 <= 2147483647)) {
+    console.log("Error: manualOnTimeoutSec must be between 0 and 2147483 seconds");
+    return false;
+  }
+  // Startup ON follows the same timeout/first-motion policy as manual ON.
+  motionControl.manualOn = status.output;
+  motionControl.automaticOn = status.output;
+  Shelly.addStatusHandler(motionSwitchStatus);
+  if (status.output) startManualOnTimer();
+  return true;
+}
+// End shared motion controller.
 
 let ALLTERCO_MFD_ID_STR = "0ba9";
 let BTHOME_SVC_ID_STR = "fcd2";
@@ -186,7 +255,7 @@ let int24 = 5;
 
 // Logs the provided message with an optional prefix to the console.
 function logger(message, prefix) {
-  if (!CONFIG.debug) {
+  if (!CONFIG.debug && prefix !== "Error") {
     return;
   }
 
@@ -357,107 +426,49 @@ function onReceivedPacket(data) {
   }
 }
 
-// Recommendation 3: Use duplicate filters per MAC address rather than globally
+// Duplicate advertisements are tracked independently for each permitted sensor.
 let lastPacketIdByAddress = {};
 
-// Callback for the BLE scanner object
 function BLEScanCallback(event, result) {
-  if (event !== BLE.Scanner.SCAN_RESULT) {
-    return;
-  }
-
-  if (typeof result.addr !== "string") {
-    return;
-  }
-
-  // Recommendation 4: Consistently normalise MAC addresses
+  if (event !== BLE.Scanner.SCAN_RESULT || !result || typeof result.addr !== "string") return;
   let addr = result.addr.toLowerCase();
-
-  // Recommendation 2: Permitted MAC addresses filter immediately,
-  // before service_data is decoded or logged.
-  if (
-    typeof CONFIG._processedMacAddresses !== "undefined" &&
-    CONFIG._processedMacAddresses !== null &&
-    CONFIG._processedMacAddresses.indexOf(addr) < 0
-  ) {
-    return;
+  if (CONFIG._processedMacAddresses !== null &&
+      CONFIG._processedMacAddresses.indexOf(addr) < 0) return;
+  if (!result.service_data || typeof result.service_data[BTHOME_SVC_ID_STR] !== "string") return;
+  let data = BTHomeDecoder.unpack(result.service_data[BTHOME_SVC_ID_STR]);
+  if (!data || data.encryption) return;
+  if (typeof data.pid !== "undefined") {
+    let last = lastPacketIdByAddress[addr];
+    let now = Date.now();
+    if (last && last.pid === data.pid && now - last.ts < 5000) return;
+    lastPacketIdByAddress[addr] = { pid: data.pid, ts: now };
   }
-
-  if (
-    typeof result.service_data === "undefined" ||
-    typeof result.service_data[BTHOME_SVC_ID_STR] === "undefined"
-  ) {
-    return;
-  }
-
-  let unpackedData = BTHomeDecoder.unpack(
-    result.service_data[BTHOME_SVC_ID_STR]
-  );
-
-  if (
-    unpackedData === null ||
-    typeof unpackedData === "undefined" ||
-    unpackedData["encryption"]
-  ) {
-    return;
-  }
-
-  // If no PID is present, do not block globally.
-  // If a PID is present, filter by MAC address.
-  if (typeof unpackedData.pid !== "undefined") {
-    if (lastPacketIdByAddress[addr] === unpackedData.pid) {
-      return;
-    }
-
-    lastPacketIdByAddress[addr] = unpackedData.pid;
-  }
-
-  unpackedData.rssi = result.rssi;
-  unpackedData.address = addr;
-
-  onReceivedPacket(unpackedData);
+  data.address = addr;
+  data.rssi = result.rssi;
+  onReceivedPacket(data);
 }
 
-// Initializes the script and performs the necessary checks and configurations
 function init() {
-  if (typeof CONFIG === "undefined") {
-    console.log("Error: Undefined config");
+  CONFIG._processedMacAddresses = null;
+  if (Array.isArray(CONFIG.allowedMacAddresses)) {
+    CONFIG._processedMacAddresses = CONFIG.allowedMacAddresses.map(function (mac) {
+      return mac.toLowerCase();
+    });
+  }
+  // Older firmware exposes enable; newer firmware activates BLE on demand.
+  let bleConfig = Shelly.getComponentConfig("ble");
+  if (bleConfig && bleConfig.enable === false) {
+    console.log("Error: Bluetooth is disabled in device settings");
     return;
   }
-
-  // Prepare the permitted MAC addresses.
-  if (typeof CONFIG.allowedMacAddresses !== "undefined") {
-    if (CONFIG.allowedMacAddresses !== null) {
-      CONFIG._processedMacAddresses =
-        CONFIG
-          .allowedMacAddresses
-          .map(function (mac) {
-            return mac.toLowerCase();
-          })
-          .filter(function (value, index, array) {
-            return array.indexOf(value) === index;
-          });
-    } else {
-      CONFIG._processedMacAddresses = null;
-    }
-  } else {
-    CONFIG._processedMacAddresses = null;
-  }
-
-  // First, register to receive scan results.
+  if (!initMotionControl()) return;
   BLE.Scanner.subscribe(BLEScanCallback);
-
-  let bleScanner = BLE.Scanner.start({
+  // Each script needs its own scan request, even when another scanner is active.
+  let scan = BLE.Scanner.start({
     duration_ms: BLE.Scanner.INFINITE_SCAN,
     active: CONFIG.active
   });
-
-  if (!bleScanner) {
-    console.log("Error: Can not start new scanner");
-    return;
-  }
-
-  console.log("Info: BLE scanner started");
+  if (!scan) console.log("Error: Cannot start BLE scanner");
 }
 
 init();

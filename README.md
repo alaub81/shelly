@@ -48,6 +48,63 @@ This repository covers Shelly scripts for automating power management and lighti
 
     Creates Uptime Kuma Monitors for shelly devices from a list
 
+## Motion sensors and the local wall switch
+
+The BLE reception and BTHome decoding originated from the official
+[Shelly BLU Motion example](https://github.com/ALLTERCO/shelly-script-examples/blob/main/ble/ble-shelly-motion.shelly.js).
+The former `shelly-blumotion-original.js` copy was removed; the three variants
+below retain that foundation and add the local light-control behaviour.
+
+The three scripts `shelly-blu-motion.js`, `shelly-blu-motion-illuminance.js`,
+and `shelly-blu-motion-darknight.js` support
+multiple motion sensors and manual control of the local relay:
+
+- Motion from any permitted sensor can turn the light on, subject to the
+  script's brightness/night conditions. It stays on until all tracked sensors
+  report no motion.
+- Manually turning the light off during motion blocks automatic ON commands
+  until all tracked sensors report no motion. The next motion cycle can turn
+  it on again. A second sensor cannot bypass this block.
+- Manually turning the light on starts a configurable idle timeout, default
+  `manualOnTimeoutSec: 180`. If no motion occurs, the light switches off when
+  the timeout expires. Set this option to `0` to disable idle expiry.
+- Any motion cancels the manual-ON timer and takes over the light until all
+  sensors report no motion. If motion is already active when the light is
+  manually enabled, it takes over immediately. This handover also applies in
+  bright conditions or daytime, regardless of automatic-ON restrictions.
+- A light already on at script startup follows the same idle-timeout and
+  first-motion behaviour as manual ON. Manual OFF cancels the idle timer.
+- Changes from the app, MQTT, or another external controller receive the same
+  treatment as the wall switch.
+
+All three variants use the same motion and wall-switch controller. `motion`
+allows automatic ON without a brightness condition. `illuminance` additionally
+requires a fresh lux reading from the sensor triggering motion, at or below
+`darknessThreshold`. `darknight` requires the same lux condition **and** night
+according to the sunrise/sunset times. Neither brightness increasing nor sunrise
+forces an already active light off; the motion cycle determines when it ends.
+Solar times are calculated locally. Without a valid device clock or valid
+coordinates, `darknight` blocks automatic ON; manual control still works.
+
+Set `allowedMacAddresses` and `switchId` for the device. Run only one of these
+motion scripts for a given relay. The wall switch must already operate that
+relay through the Shelly input configuration; these scripts do not implement
+button handling for a detached input or change the device's input settings.
+
+The lock uses the motion states actually received over BLE, not a fixed timer.
+A BLU Motion sensor can remain active while movement continues; the next
+motion cycle requires its no-motion report first. Lost no-motion packets or an
+unreachable sensor can leave a tracked sensor active. Script restarts clear
+the sensor states and the manual-OFF lock; these states are not persisted.
+If the light is on after a restart, a new full manual-ON idle timeout starts.
+
+`shelly-mqtt-basic.js` controls a remote MQTT topic and does not receive relay
+state feedback. It does not implement this local wall-switch behaviour.
+
+Run the controller and BLE simulation tests with
+`node --test tests/motion.test.cjs`. These tests mock Shelly APIs; verify the
+chosen script on a device with its actual input mode and firmware as well.
+
 ## `shelly-idle-timer.js`
 
 This Shelly script, `shelly-idle-timer.js`, is designed to monitor the power consumption of a specified switchID on a Shelly device. It turns off the switch automatically after a specified idle time if the power remains below a set threshold, helping save energy by turning off devices that are not actively in use.
@@ -169,7 +226,34 @@ This script provides a robust way to control lighting based on motion detection,
 
 This script is designed to control a light based on motion detection from Bluetooth Low Energy (BLE) sensors and ambient light conditions. It ensures that the light only turns on when it’s dark and motion is detected, and turns off only when there is no more detected motion from any sensor.
 
-The script uses geographic coordinates to calculate sunrise and sunset times, enabling it to distinguish between night and day. Additionally, the light status is checked to avoid redundant on/off commands.
+The script calculates sunrise and sunset locally from the device's Unix time
+and its location using NOAA/Meeus solar equations. Optional `CONFIG.latitude`
+and `CONFIG.longitude` overrides take priority over the device's saved location.
+Each value defaults to `null` (or can be omitted), which reads the corresponding
+`Shelly.getComponentConfig("sys").location.lat/lon` value instead. Zero is a valid
+override. Invalid explicit overrides block automatic ON rather than silently
+falling back to the device location. Set the default location in the Shelly's
+device settings. Changes are picked up on the next solar/night check without a
+script restart. Missing or invalid location data blocks automatic ON and clears
+the cached solar times; manual control remains available. There are no HTTP
+requests, external solar APIs, downloaded tables, or extra libraries. The
+calculated events use the standard apparent sunrise/sunset horizon of -0.833°.
+Reference: [NOAA solar calculation details](https://gml.noaa.gov/grad/solcalc/calcdetails.html).
+
+Rise/set times are cached per mean solar day and location, then recalculated on
+demand when either changes. For the actual night gate the current solar altitude
+is evaluated, which also handles events on neighbouring UTC dates and polar
+day/night without depending on a civil timezone or daylight saving time.
+`sunriseTime`/`sunsetTime` contain UTC Date objects, or `null` when an event does
+not occur; `sunCondition` reports `normal`, `polarDay`, `polarNight`, or
+`transition`. `unavailable` means that the clock or coordinates are invalid.
+
+A correct device clock is still required. Configure the Shelly's SNTP server
+to a local time server (for example, on the router/NAS) to operate without public
+Internet access. Until a usable time is available after a reboot, automatic ON
+is blocked. Manual ON and its 180-second timeout/motion handover still work.
+The calculation accepts years 2000 through 2100 and geographic coordinates in
+the ranges latitude -90…90 and longitude -180…180 (east positive).
 
 Note: Bluetooth (BLE) must be enabled in the device settings for this script to function correctly.
 
@@ -187,7 +271,7 @@ Note: Bluetooth (BLE) must be enabled in the device settings for this script to 
 
 - **`motionHandler`**: Handles motion events for each sensor. It increments the active motion count when motion is detected and reduces it when motion ends.
 - **`illuminanceHandler`**: Updates the current ambient light value in lux to decide if it's dark enough.
-- **`updateSunTimes`**: Fetches sunrise and sunset times based on geographic coordinates.
+- **`updateSunTimes`**: Calculates and caches local sunrise/sunset times; no network access.
 
 ### Script Configuration Parameters
 
@@ -203,9 +287,12 @@ Note: Bluetooth (BLE) must be enabled in the device settings for this script to 
   ```
 
 - **`switchId`**: *Number* — Specifies the ID of the Shelly switch that should be activated upon motion detection in darkness. This ID is used to identify the target switch when calling `Shelly.call("Switch.Set", { id: switchId, on: motion })`. *Default*: `0`
-- **`latitude`** *(float)*: The latitude of your location, used to calculate sunrise and sunset times.
-- **`longitude`** *(float)*: The longitude of your location.
-- **`timezone`** *(string)*: Timezone identifier (e.g., `UTC`) for the sunrise/sunset API request.
+- **Device location**: Configure latitude and longitude in the Shelly's own
+  location settings (`sys.location.lat` / `sys.location.lon`).
+- **`latitude`**, **`longitude`** *(number or null)*: Optional coordinate overrides.
+  Default `null` uses the corresponding value from the device settings. For
+  example, set `latitude: 49.7, longitude: 8.8` to override both coordinates.
+- No separate `timezone` setting is required for the solar calculation.
 - **`darknessThreshold`** *(integer)*: Sets the lux threshold below which it’s considered "dark." If current illuminance falls below this, the system considers it dark enough to turn on the light when motion is detected.
 
 #### Debug and Scanning Settings

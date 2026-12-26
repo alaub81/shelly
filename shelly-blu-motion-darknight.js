@@ -14,21 +14,26 @@ let CONFIG = {
   // Which of the device output should be switched
   switchId: 0,
 
+  // Manual ON without motion: switch off after this many seconds (0 disables it).
+  // Any active motion cancels this timer and takes over until all sensors clear.
+  manualOnTimeoutSec: 180,
+
   // Threshold value for darkness in lux
   darknessThreshold: 1, // Lighting value below this value is considered ‘dark’
 
-  // Geographical coordinates
-  latitude: 49.70876653275439,
-  longitude: 8.8062444123138,
-  // do not change that
-  timezone: "UTC",
+  // Optional coordinate overrides. null/omitted uses the corresponding Shelly location value.
+  latitude: null,
+  longitude: null,
 
   // Space for the sunrise and sunset times, do not change!
   sunriseTime: null,
   sunsetTime: null,
+  sunCondition: "unavailable",
 
   // Space for current lighting value, do not change
   currentIlluminance: null,
+  illuminanceMaxAgeMs: 60000,
+  illuminanceBySensor: {},
 
   // Space for the number of active motion detection, do not change
   activeMotionCount: 0,
@@ -36,96 +41,303 @@ let CONFIG = {
   // Space for the object to save the movement status of each sensor
   motionStates: {},
 
-  // Function for retrieving the solar times
+  // Calculate locally on demand; cached until the next solar day or location change.
   updateSunTimes: function () {
-    let url = "https://api.sunrise-sunset.org/json?lat=" + CONFIG.latitude + "&lng=" + CONFIG.longitude + "&formatted=0&tzid=" + CONFIG.timezone;
-
-    Shelly.call("HTTP.GET", { url: url }, function (result) {
-      if (result && result.code === 200) {
-        let data = JSON.parse(result.body);
-        // sunrise / sunset can be changed to civil_twilight_begin / civil_twilight_end 
-        CONFIG.sunriseTime = new Date(data.results.sunrise);
-        CONFIG.sunsetTime = new Date(data.results.sunset);
-        logger(["current time:", new Date(), "isNightTime:", CONFIG.isNightTime()], "Info");
-        logger(["Sunrise:", CONFIG.sunriseTime, "Sunset:", CONFIG.sunsetTime, "Longitude:", CONFIG.longitude, "Latitude:", CONFIG.latitude, "URL", url], "Info");
-      } else {
-        logger("Failed to fetch sunrise/sunset times.", "Info");
-      }
-    });
+    return refreshSolarTimes();
   },
 
   illuminanceHandler: function (illuminance, eventData) {
+    let sensorID = eventData.address || eventData.deviceID;
+    CONFIG.illuminanceBySensor[sensorID] = { lux: illuminance, ts: Date.now() };
     CONFIG.currentIlluminance = illuminance;
-    logger(["Current illuminance:", illuminance], "Info");
+    logger(["Current illuminance:", sensorID, illuminance], "Info");
   },
 
-  // Checks whether it is night based on the sun times
+  // Use the current solar altitude, including polar days and midnight crossings.
   isNightTime: function () {
-    //console.log("in isNightTime Function");
-    if (CONFIG.sunriseTime === null || CONFIG.sunsetTime === null) {
-      logger("Sunrise or sunset time is not set yet.", "Error");
-      return false; // or another default behavior
-    }
-    let now = new Date();
-    return now >= CONFIG.sunsetTime || now < CONFIG.sunriseTime;
+    let now = CONFIG.updateSunTimes();
+    if (now === null) return false;
+    return solarAltitudeSin(now, solarCache.latitude, solarCache.longitude) < Math.sin(-0.833 * SOLAR_RAD);
   },
 
   motionHandler: function (motion, eventData) {
-    let sensorID = eventData.address || eventData.deviceID; // Use ‘address’ or ‘deviceID’ of the sensor as sensorID
-    if (typeof CONFIG.motionStates[sensorID] === "undefined") {
-      CONFIG.motionStates[sensorID] = false;
-    }
-    logger(["current time:", new Date(), "Sunrise:", CONFIG.sunriseTime, "Sunset:", CONFIG.sunsetTime, "isNightTime:", CONFIG.isNightTime(), "lux:", CONFIG.currentIlluminance], "Info");
-    if (motion) {
-      // If movement is detected and the sensor has not yet signalled any movement
-      if (!CONFIG.motionStates[sensorID]) {
-        // Motion of the sensor is recognised for the first time
-        CONFIG.motionStates[sensorID] = true;  // Set status to ‘Motion detected’
-        CONFIG.activeMotionCount++; // Motion detected - increase counter
-        logger(["Motion detected from sensor:", sensorID, "Active motion count:", CONFIG.activeMotionCount], "Info");
-        // Check whether it is dark enough and night
-        if (CONFIG.currentIlluminance !== null && CONFIG.currentIlluminance <= CONFIG.darknessThreshold && CONFIG.isNightTime()) {
-          logger("Motion detected in darkness.", "Info");
-          // Query the status of the light before it is switched on
-          Shelly.call("Switch.GetStatus", { id: CONFIG.switchId }, function (status) {
-            if (!status.output) { // Only switch on when the light is of
-              Shelly.call("Switch.Set", { id: CONFIG.switchId, on: true });
-              logger("light turned on.", "Info");
-            } else {
-              logger("light is already on.", "Info");
-            }
-          });  
-        } else {
-          logger("Motion detected but ignored due to sufficient light.", "Info");
-        }
-      }  
-    } else {
-      // If no more motion is detected and the sensor previously signalled motion
-      if (CONFIG.motionStates[sensorID]) {
-        // Motion of the sensor is terminated
-        CONFIG.motionStates[sensorID] = false; // Set status to ‘no motion’
-        CONFIG.activeMotionCount = Math.max(0, CONFIG.activeMotionCount - 1); // Reduce counter
-        logger(["Motion ended from sensor:", sensorID, "Active motion count:", CONFIG.activeMotionCount], "Info");
-        // Switch off the light if no more movement is detected by any sensor
-        if (CONFIG.activeMotionCount === 0) {
-          // Query the status of the light before it is switched off
-          Shelly.call("Switch.GetStatus", { id: CONFIG.switchId }, function (status) {
-            if (status.output) { // Only switch off when the light is on
-              Shelly.call("Switch.Set", { id: CONFIG.switchId, on: false });
-              logger("No motion detected from any sensor, light turned off.", "Info");
-            } else {
-              logger("No motion detected from any sensor, but light is already off.", "Info");
-            }
-          });
-        }
-      }
-    }
-    // Debug output for the number of active motion detections
-    logger(["Active motion count:", CONFIG.activeMotionCount], "Info");
+    let sensorID = eventData.address || eventData.deviceID;
+    let info = CONFIG.illuminanceBySensor[sensorID];
+    let allowed = !!info && Date.now() - info.ts <= CONFIG.illuminanceMaxAgeMs &&
+      info.lux <= CONFIG.darknessThreshold && CONFIG.isNightTime();
+    handleMotion(motion, eventData, allowed);
   },
 };
 
 /******************* STOP CHANGE HERE *******************/
+
+// Keep this controller identical in the three standalone relay scripts.
+// A physical switch must already control this relay through Shelly's input mode.
+let motionControl = {
+  blocked: false,
+  manualOn: false,
+  manualTimer: null,
+  manualTimerGeneration: 0,
+  automaticOn: false,
+  wantOn: false,
+  pending: false,
+  expectedChanges: [],
+  revision: 0,
+  scriptSource: "script:" + Shelly.getCurrentScriptId()
+};
+
+function cancelManualOnTimer() {
+  motionControl.manualTimerGeneration++;
+  if (motionControl.manualTimer !== null) {
+    Timer.clear(motionControl.manualTimer);
+    motionControl.manualTimer = null;
+  }
+}
+
+function startManualOnTimer() {
+  cancelManualOnTimer();
+  if (CONFIG.manualOnTimeoutSec === 0) return;
+  let generation = motionControl.manualTimerGeneration;
+  motionControl.manualTimer = Timer.set(CONFIG.manualOnTimeoutSec * 1000, false, function () {
+    // Ignore a timeout already queued when the timer was cancelled/replaced.
+    if (generation !== motionControl.manualTimerGeneration || !motionControl.manualOn) return;
+    motionControl.manualTimer = null;
+    motionControl.manualOn = false;
+    motionControl.wantOn = CONFIG.activeMotionCount > 0;
+    motionControl.automaticOn = true;
+    logger("Manual ON timeout expired without motion", "Info");
+    reconcileMotionLight();
+  });
+}
+
+function takeOverManualLight() {
+  cancelManualOnTimer();
+  motionControl.manualOn = false;
+  motionControl.automaticOn = true;
+  motionControl.wantOn = true;
+}
+
+function isMotionCommand(source, output) {
+  if (source === motionControl.scriptSource) return true;
+  if (source !== "script" && typeof source === "string" && source !== "") return false;
+  for (let i = 0; i < motionControl.expectedChanges.length; i++) {
+    if (motionControl.expectedChanges[i].on === output) return true;
+  }
+  return false;
+}
+
+function forgetMotionChange(change) {
+  let index = motionControl.expectedChanges.indexOf(change);
+  if (index >= 0) motionControl.expectedChanges.splice(index, 1);
+}
+
+function motionSwitchStatus(event) {
+  if (event.component !== "switch:" + CONFIG.switchId || !event.delta) return;
+  let delta = event.delta;
+  if (typeof delta.output !== "boolean" && typeof delta.source !== "string") return;
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  let output = typeof delta.output === "boolean" ? delta.output : status && status.output;
+  if (typeof output !== "boolean") return;
+  let source = typeof delta.source === "string" ? delta.source : status && status.source;
+
+  if (isMotionCommand(source, output)) {
+    // Notifications may arrive after an RPC callback already queued the opposite state.
+    for (let i = 0; i < motionControl.expectedChanges.length; i++) {
+      if (motionControl.expectedChanges[i].on === output) {
+        motionControl.expectedChanges.splice(i, 1);
+        break;
+      }
+    }
+    // A queued ON can arrive after manual OFF. Reconcile it with the lock.
+    motionControl.automaticOn = output;
+    reconcileMotionLight();
+    return;
+  }
+
+  // Also recognise source-only changes: manually taking over an already lit relay.
+  motionControl.revision++;
+  cancelManualOnTimer();
+  motionControl.manualOn = output && CONFIG.activeMotionCount === 0;
+  motionControl.automaticOn = output;
+  motionControl.wantOn = output && CONFIG.activeMotionCount > 0;
+  if (motionControl.manualOn) startManualOnTimer();
+  motionControl.blocked = !output && CONFIG.activeMotionCount > 0;
+  logger(["External light change:", output, "Motion blocked:", motionControl.blocked], "Info");
+}
+
+function reconcileMotionLight() {
+  if (motionControl.pending) return;
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  if (!status || typeof status.output !== "boolean") {
+    logger("Cannot read relay status", "Error");
+    return;
+  }
+  let on = motionControl.manualOn ||
+    (motionControl.wantOn && !motionControl.blocked && CONFIG.activeMotionCount > 0);
+  if (on === status.output) return;
+  // Only switch off light managed by this controller (manual or automatic ON).
+  if (!on && !motionControl.automaticOn) return;
+
+  let revision = motionControl.revision;
+  let ownedBefore = motionControl.automaticOn;
+  motionControl.pending = true;
+  let change = { on: on };
+  motionControl.expectedChanges.push(change);
+  // Bound memory if a firmware suppresses notifications for unchanged outputs.
+  if (motionControl.expectedChanges.length > 8) motionControl.expectedChanges.shift();
+  motionControl.automaticOn = on;
+  Shelly.call("Switch.Set", { id: CONFIG.switchId, on: on }, function (result, code, message) {
+    motionControl.pending = false;
+    if (code !== 0) {
+      forgetMotionChange(change);
+      if (revision === motionControl.revision) motionControl.automaticOn = ownedBefore;
+      logger(["Switch.Set failed:", code, message], "Error");
+      return;
+    }
+    // Sensor/manual state may have changed while the command was in flight.
+    let current = Shelly.getComponentStatus("switch", CONFIG.switchId);
+    if (current && isMotionCommand(current.source, current.output)) {
+      motionControl.automaticOn = current.output;
+    }
+    reconcileMotionLight();
+  });
+}
+
+function handleMotion(motion, eventData, canTurnOn) {
+  let sensorID = eventData.address || eventData.deviceID;
+  if (typeof sensorID !== "string") return;
+  sensorID = sensorID.toLowerCase();
+  let previous = CONFIG.motionStates[sensorID] === true;
+  CONFIG.motionStates[sensorID] = motion;
+  if (previous === motion) return;
+  CONFIG.activeMotionCount += motion ? 1 : -1;
+  // Manual ON bypasses brightness/night restrictions for this motion cycle.
+  if (motion && motionControl.manualOn) takeOverManualLight();
+
+  if (CONFIG.activeMotionCount === 0) {
+    motionControl.blocked = false;
+    motionControl.wantOn = false;
+  } else if (motion && !motionControl.blocked && canTurnOn) {
+    motionControl.wantOn = true;
+  }
+  logger(["Motion:", sensorID, motion, "Active:", CONFIG.activeMotionCount,
+    "Blocked:", motionControl.blocked], "Info");
+  reconcileMotionLight();
+}
+
+function initMotionControl() {
+  let status = Shelly.getComponentStatus("switch", CONFIG.switchId);
+  if (!status || typeof status.output !== "boolean") {
+    console.log("Error: Configured switch does not exist");
+    return false;
+  }
+  if (typeof CONFIG.manualOnTimeoutSec !== "number" ||
+      !(CONFIG.manualOnTimeoutSec >= 0 && CONFIG.manualOnTimeoutSec * 1000 <= 2147483647)) {
+    console.log("Error: manualOnTimeoutSec must be between 0 and 2147483 seconds");
+    return false;
+  }
+  // Startup ON follows the same timeout/first-motion policy as manual ON.
+  motionControl.manualOn = status.output;
+  motionControl.automaticOn = status.output;
+  Shelly.addStatusHandler(motionSwitchStatus);
+  if (status.output) startManualOnTimer();
+  return true;
+}
+// End shared motion controller.
+
+// Local solar calculations: NOAA/Meeus, standard horizon at -0.833 degrees.
+// https://gml.noaa.gov/grad/solcalc/calcdetails.html
+// https://gml.noaa.gov/grad/solcalc/solareqns.PDF
+// East longitudes are positive. All times are absolute UTC instants.
+let SOLAR_RAD = Math.PI / 180;
+let solarCache = { day: null, latitude: null, longitude: null };
+
+function solarParameters(unixSeconds) {
+  let t = (unixSeconds / 86400 + 2440587.5 - 2451545) / 36525;
+  let meanLongitude = (280.46646 + t * (36000.76983 + 0.0003032 * t)) * SOLAR_RAD;
+  let anomaly = (357.52911 + t * (35999.05029 - 0.0001537 * t)) * SOLAR_RAD;
+  let eccentricity = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+  let center = Math.sin(anomaly) * (1.914602 - t * (0.004817 + 0.000014 * t)) +
+    Math.sin(2 * anomaly) * (0.019993 - 0.000101 * t) + Math.sin(3 * anomaly) * 0.000289;
+  let omega = (125.04 - 1934.136 * t) * SOLAR_RAD;
+  let apparentLongitude = meanLongitude + (center - 0.00569 - 0.00478 * Math.sin(omega)) * SOLAR_RAD;
+  let obliquity = (23 + (26 + (21.448 - t * (46.815 + t * (0.00059 - 0.001813 * t))) / 60) / 60 +
+    0.00256 * Math.cos(omega)) * SOLAR_RAD;
+  let y = Math.tan(obliquity / 2);
+  y = y * y;
+  let equationTime = 4 / SOLAR_RAD * (y * Math.sin(2 * meanLongitude) -
+    2 * eccentricity * Math.sin(anomaly) +
+    4 * eccentricity * y * Math.sin(anomaly) * Math.cos(2 * meanLongitude) -
+    0.5 * y * y * Math.sin(4 * meanLongitude) -
+    1.25 * eccentricity * eccentricity * Math.sin(2 * anomaly));
+  return {
+    declination: Math.asin(Math.sin(obliquity) * Math.sin(apparentLongitude)),
+    equationTime: equationTime
+  };
+}
+
+function solarAltitudeSin(unixSeconds, latitude, longitude) {
+  let parameters = solarParameters(unixSeconds);
+  let hourAngle = ((unixSeconds % 86400) / 240 + parameters.equationTime / 4 + longitude - 180) * SOLAR_RAD;
+  let lat = latitude * SOLAR_RAD;
+  return Math.sin(lat) * Math.sin(parameters.declination) +
+    Math.cos(lat) * Math.cos(parameters.declination) * Math.cos(hourAngle);
+}
+
+function calculateSolarEvent(noon, latitude, direction) {
+  let time = noon;
+  let lat = latitude * SOLAR_RAD;
+  // Refine declination/equation of time at the event rather than just at noon.
+  for (let i = 0; i < 3; i++) {
+    let parameters = solarParameters(time);
+    let cosHourAngle = (Math.sin(-0.833 * SOLAR_RAD) - Math.sin(lat) * Math.sin(parameters.declination)) /
+      (Math.cos(lat) * Math.cos(parameters.declination));
+    if (cosHourAngle > 1) return { time: null, condition: "polarNight" };
+    if (cosHourAngle < -1) return { time: null, condition: "polarDay" };
+    time = noon - parameters.equationTime * 60 + direction * Math.acos(cosHourAngle) / SOLAR_RAD * 240;
+  }
+  return { time: time, condition: "normal" };
+}
+
+function refreshSolarTimes() {
+  let sys = Shelly.getComponentStatus("sys");
+  let now = sys && sys.unixtime;
+  // Read each time so changes in the device settings invalidate the solar cache.
+  let sysConfig = Shelly.getComponentConfig("sys");
+  let location = sysConfig && sysConfig.location;
+  let lat = CONFIG.latitude;
+  let lon = CONFIG.longitude;
+  if (lat === null || typeof lat === "undefined") lat = location && location.lat;
+  if (lon === null || typeof lon === "undefined") lon = location && location.lon;
+  // An unset device clock must not accidentally enable the night gate.
+  if (typeof now !== "number" || !(now >= 946684800 && now < 4133980800) ||
+      typeof lat !== "number" || !(lat >= -90 && lat <= 90) ||
+      typeof lon !== "number" || !(lon >= -180 && lon <= 180)) {
+    solarCache.day = null;
+    CONFIG.sunriseTime = null;
+    CONFIG.sunsetTime = null;
+    CONFIG.sunCondition = "unavailable";
+    return null;
+  }
+  // Choose the date at the observer's mean solar longitude, not the UTC date.
+  // Rise/set events can legitimately fall on neighbouring UTC calendar dates.
+  let day = Math.floor((now + lon * 240) / 86400);
+  if (solarCache.day !== day || solarCache.latitude !== lat || solarCache.longitude !== lon) {
+    let noon = day * 86400 + 43200 - lon * 240;
+    let rise = calculateSolarEvent(noon, lat, -1);
+    let set = calculateSolarEvent(noon, lat, 1);
+    CONFIG.sunriseTime = rise.time === null ? null : new Date(rise.time * 1000);
+    CONFIG.sunsetTime = set.time === null ? null : new Date(set.time * 1000);
+    CONFIG.sunCondition = rise.condition === set.condition ? rise.condition : "transition";
+    solarCache.day = day;
+    solarCache.latitude = lat;
+    solarCache.longitude = lon;
+    logger(["Local solar times (UTC):", CONFIG.sunriseTime, CONFIG.sunsetTime,
+      CONFIG.sunCondition], "Info");
+  }
+  return now;
+}
+// End local solar calculations.
 
 let ALLTERCO_MFD_ID_STR = "0ba9";
 let BTHOME_SVC_ID_STR = "fcd2";
@@ -137,22 +349,10 @@ let int16 = 3;
 let uint24 = 4;
 let int24 = 5;
 
-// Initialisation, including solar time update
-function updateAPI() {
-  CONFIG.updateSunTimes(); // Retrieve sun times at the start
-  // Interval for regular update of the solar times every hour
-  Timer.set(3600000  /* 1 hour in milliseconds */, true, function () {
-    CONFIG.updateSunTimes();
-  });
-}
-
-updateAPI();
-
-
 //Logs the provided message with an optional prefix to the console.
 function logger(message, prefix) {
   //exit if the debug isn't enabled
-  if (!CONFIG.debug) {
+  if (!CONFIG.debug && prefix !== "Error") {
     return;
   }
 
@@ -298,104 +498,49 @@ function onReceivedPacket (data) {
   }
 }
 
-//saving the id of the last packet, this is used to filter the duplicated packets
-let lastPacketId = 0x100;
+// Duplicate advertisements are tracked independently for each permitted sensor.
+let lastPacketIdByAddress = {};
 
-// Callback for the BLE scanner object
 function BLEScanCallback(event, result) {
-  //exit if not a result of a scan
-  if (event !== BLE.Scanner.SCAN_RESULT) {
-    return;
+  if (event !== BLE.Scanner.SCAN_RESULT || !result || typeof result.addr !== "string") return;
+  let addr = result.addr.toLowerCase();
+  if (CONFIG._processedMacAddresses !== null &&
+      CONFIG._processedMacAddresses.indexOf(addr) < 0) return;
+  if (!result.service_data || typeof result.service_data[BTHOME_SVC_ID_STR] !== "string") return;
+  let data = BTHomeDecoder.unpack(result.service_data[BTHOME_SVC_ID_STR]);
+  if (!data || data.encryption) return;
+  if (typeof data.pid !== "undefined") {
+    let last = lastPacketIdByAddress[addr];
+    let now = Date.now();
+    if (last && last.pid === data.pid && now - last.ts < 5000) return;
+    lastPacketIdByAddress[addr] = { pid: data.pid, ts: now };
   }
-
-  //exit if service_data member is missing
-  if (
-    typeof result.service_data === "undefined" ||
-    typeof result.service_data[BTHOME_SVC_ID_STR] === "undefined"
-  ) {
-    return;
-  }
-
-  let unpackedData = BTHomeDecoder.unpack(
-    result.service_data[BTHOME_SVC_ID_STR]
-  );
-
-  //exit if unpacked data is null or the device is encrypted
-  if (
-    unpackedData === null ||
-    typeof unpackedData === "undefined" ||
-    unpackedData["encryption"]
-  ) {
-    logger("Encrypted devices are not supported", "Error");
-    return;
-  }
-
-  //exit if the event is duplicated
-  if (lastPacketId === unpackedData.pid) {
-    return;
-  }
-
-  lastPacketId = unpackedData.pid;
-
-  unpackedData.rssi = result.rssi;
-  unpackedData.address = result.addr;
-
-  onReceivedPacket(unpackedData);
+  data.address = addr;
+  data.rssi = result.rssi;
+  onReceivedPacket(data);
 }
 
-// Initializes the script and performs the necessary checks and configurations
 function init() {
-  //exit if can't find the config
-  if (typeof CONFIG === "undefined") {
-    console.log("Error: Undefined config");
-    return;
-  }
-
-  //get the config of ble component
-  let BLEConfig = Shelly.getComponentConfig("ble");
-
-  //exit if the BLE isn't enabled
-  if (!BLEConfig.enable) {
-    console.log(
-      "Error: The Bluetooth is not enabled, please enable it from settings"
-    );
-    return;
-  }
-
-  //check if the scanner is already running
-  if (BLE.Scanner.isRunning()) {
-    console.log("Info: The BLE gateway is running, the BLE scan configuration is managed by the device");
-  }
-  else {
-    //start the scanner
-    let bleScanner = BLE.Scanner.start({
-        duration_ms: BLE.Scanner.INFINITE_SCAN,
-        active: CONFIG.active
+  CONFIG._processedMacAddresses = null;
+  if (Array.isArray(CONFIG.allowedMacAddresses)) {
+    CONFIG._processedMacAddresses = CONFIG.allowedMacAddresses.map(function (mac) {
+      return mac.toLowerCase();
     });
-
-    if(!bleScanner) {
-      console.log("Error: Can not start new scanner");
-    }
   }
-
-  if (
-    typeof CONFIG.allowedMacAddresses !== "undefined"
-  ) {
-    if(CONFIG.allowedMacAddresses !== null) {
-      // Process configured mac addresses all to lower case and remove duplicates. 
-      CONFIG._processedMacAddresses = 
-        CONFIG
-          .allowedMacAddresses
-          .map(function (mac) { return mac.toLowerCase(); })
-          .filter(function (value, index, array) { return array.indexOf(value) === index; })
-    }
-    else {
-      CONFIG._processedMacAddresses = null;
-    }
+  // Older firmware exposes enable; newer firmware activates BLE on demand.
+  let bleConfig = Shelly.getComponentConfig("ble");
+  if (bleConfig && bleConfig.enable === false) {
+    console.log("Error: Bluetooth is disabled in device settings");
+    return;
   }
-
-  //subscribe a callback to BLE scanner
+  if (!initMotionControl()) return;
   BLE.Scanner.subscribe(BLEScanCallback);
+  // Each script needs its own scan request, even when another scanner is active.
+  let scan = BLE.Scanner.start({
+    duration_ms: BLE.Scanner.INFINITE_SCAN,
+    active: CONFIG.active
+  });
+  if (!scan) console.log("Error: Cannot start BLE scanner");
 }
 
 init();
