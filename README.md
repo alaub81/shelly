@@ -101,8 +101,32 @@ If the light is on after a restart, a new full manual-ON idle timeout starts.
 `shelly-mqtt-basic.js` controls a remote MQTT topic and does not receive relay
 state feedback. It does not implement this local wall-switch behaviour.
 
-Run the controller and BLE simulation tests with
-`node --test tests/motion.test.cjs`. These tests mock Shelly APIs; verify the
+The MQTT script requests its own BLE scan, including when another scanner is
+running, and supports current BLE configuration without the former global
+`enable` field. Identical advertisements are filtered per sensor for five
+seconds; changed payloads and reused packet IDs after that window are accepted.
+
+With `useDarknessThreshold: true`, automatic ON requires a lux reading from the
+reporting sensor no older than `illuminanceMaxAgeMs` (default 60000). Lux is
+processed before motion from the same advertisement. A dark second sensor can
+enable ON even if the first sensor was too bright. Subsequent active reports
+can also permit ON when fresh lux becomes dark enough. Once ON was requested,
+the target stays on until all tracked sensors clear. A cycle that never
+requested ON does not send an unsolicited OFF. The lux filter remains disabled
+by default.
+
+The latest MQTT command is kept in memory and requeued on reconnection. An
+offline ON followed by motion ending is replaced with OFF; obsolete commands
+are not replayed. A publish that could not be queued is retried while connected,
+using `mqtt.retryIntervalMs` (default 5000). A successful publish confirms only
+queueing, not the actual state of the remote target. Every script startup resets
+the desired state to OFF and sends it immediately if MQTT is connected, or on
+the next connection. This also applies if BLE is disabled or fails to start.
+Motion detected before MQTT connects updates the pending state to ON; no obsolete
+startup OFF is sent after that. If motion ends again before connection, OFF is sent.
+
+Run the controller, BLE and MQTT simulation tests with
+`node --test tests/*.test.cjs`. These tests mock Shelly APIs; verify the
 chosen script on a device with its actual input mode and firmware as well.
 
 ## `shelly-idle-timer.js`

@@ -7,8 +7,9 @@
  *
  *   - When at least one configured motion sensor reports motion ("ON"),
  *     the script publishes the configured MQTT "ON" payload.
- *   - When all configured motion sensors report no motion ("OFF"),
+ *   - After requesting ON, when all configured sensors report no motion,
  *     the script publishes the configured MQTT "OFF" payload.
+ *   - At script startup, OFF is requested as soon as MQTT is connected.
  *
  * Optionally the script can turn the light on only when it is dark enough
  * based on the illuminance (lux) value reported by the BLU devices.
@@ -17,45 +18,27 @@
  *   - Bluetooth (BLE) must be enabled on the Shelly device.
  *   - MQTT must be enabled and correctly configured on the Shelly device.
  *   - The BLU devices must send BTHome v2 packets (UUID 0xFCD2).
- *
- * Configuration:
- *   - Edit the CONFIG object below:
- *       - debug:               enable/disable debug logging
- *       - active:              active vs. passive BLE scanning
- *       - darknessThreshold:   lux threshold below which it is considered dark
- *       - useDarknessThreshold: if true, only turn on light when it is dark
- *       - allowedMacAddresses: list of BLU motion sensor MAC addresses
- *       - mqtt:                topic and payloads for light ON/OFF
- *
- * Notes:
- *   - MAC addresses in allowedMacAddresses should be lower-case and
- *     colon-separated (e.g. "0b:ae:5f:33:9b:3c").
- *   - The script keeps track of how many sensors are currently reporting
- *     motion; it sends MQTT "ON" only when the first sensor becomes active,
- *     and "OFF" only when the last active sensor clears.
  */
 
 /******************* START CHANGE HERE *******************/
 let CONFIG = {
-  // When set to true, debug messages will be logged to the console
-  debug: true,
+  // When set to true, debug messages will be logged to the console.
+  // For production use, keep this false to reduce CPU/log load.
+  debug: false,
 
-  // When set to true and the script owns the scanner, the scan will be active.
-  // Active scan means the scanner will ping back the Bluetooth device to receive
-  // all its data, but it will drain the battery faster.
+  // When true, request active scanning; otherwise request passive scanning.
   active: false,
 
   // --- Darkness handling ----------------------------------------------------
-  // Lux threshold: values at or below this are considered "dark".
   darknessThreshold: 10,
 
   // If true, the light will only be turned on when
-  // currentIlluminance <= darknessThreshold.
-  // If false, brightness is ignored and motion always turns the light on.
+  // the reporting sensor has a fresh lux value <= darknessThreshold.
   useDarknessThreshold: false,
+  illuminanceMaxAgeMs: 60000,
 
-  // When `allowedMacAddresses` is set to null, events from every Bluetooth
-  // device are accepted. Otherwise, only these MAC addresses are processed.
+  // When allowedMacAddresses is null, events from every Bluetooth device are accepted.
+  // Otherwise, only these MAC addresses are processed.
   allowedMacAddresses: [
     "f4:b3:b1:83:bd:67",
     "0c:ae:5f:62:11:1d"
@@ -64,149 +47,114 @@ let CONFIG = {
   // --- MQTT configuration for the light ------------------------------------
   mqtt: {
     enabled: true,
-
-    // Single MQTT topic that receives ON/OFF commands for the light.
     topic: "homie/laub-raspi3-dp/display/powerswitch/set",
-
-    // Payloads for switching the light
     payloadOn: "true",
     payloadOff: "false",
-
     qos: 1,
-    retain: false
+    retain: false,
+    // Retry an unqueued command after this delay while MQTT is connected.
+    retryIntervalMs: 5000
   },
 
   // --- Internal state (do not modify) --------------------------------------
-  currentIlluminance: null, // last reported illuminance in lux
-  motionStates: {},         // per-sensor motion state: sensorID -> true/false
-  activeMotionCount: 0,     // number of sensors currently reporting motion
+  currentIlluminance: null,
+  illuminanceBySensor: {},
+  motionStates: {},
+  activeMotionCount: 0,
 
-  /**
-   * Called when motion is reported from the filtered Shelly BLU Motion devices.
-   * @param {Boolean} motion true when there is motion, false otherwise.
-   * @param {Object} eventData Object containing all parameters received from the device.
-   */
   motionHandler: function (motion, eventData) {
     let sensorID = eventData.address || eventData.deviceID;
-
-    // Initialize motion state for this sensor if needed
-    if (typeof CONFIG.motionStates[sensorID] === "undefined") {
-      CONFIG.motionStates[sensorID] = false;
-    }
+    if (typeof sensorID !== "string") return;
+    sensorID = sensorID.toLowerCase();
+    let previous = CONFIG.motionStates[sensorID] === true;
+    CONFIG.motionStates[sensorID] = motion;
+    if (previous !== motion) CONFIG.activeMotionCount += motion ? 1 : -1;
 
     if (motion) {
-      // --- Motion detected ---------------------------------------------------
-      if (!CONFIG.motionStates[sensorID]) {
-        // Transition from OFF -> ON for this sensor
-        CONFIG.motionStates[sensorID] = true;
-        CONFIG.activeMotionCount++;
-
-        logger(
-          [
-            "Motion ON from",
-            sensorID,
-            "ActiveMotionCount:",
-            CONFIG.activeMotionCount
-          ],
-          "Info"
-        );
-
-        // Only when this is the first active sensor we consider turning on the light
-        if (CONFIG.activeMotionCount === 1) {
-          let darkEnough = true;
-
-          if (CONFIG.useDarknessThreshold) {
-            // If we have a valid illuminance value, compare against threshold.
-            // If we have never seen a lux value, treat it as darkEnough = true.
-            if (CONFIG.currentIlluminance !== null) {
-              darkEnough = CONFIG.currentIlluminance <= CONFIG.darknessThreshold;
-            }
-          }
-
-          if (darkEnough && CONFIG.mqtt && CONFIG.mqtt.enabled) {
-            MQTT.publish(
-              CONFIG.mqtt.topic,
-              String(CONFIG.mqtt.payloadOn),
-              CONFIG.mqtt.qos,
-              CONFIG.mqtt.retain
-            );
-            logger(
-              [
-                "MQTT ON sent to",
-                CONFIG.mqtt.topic,
-                "payload:",
-                CONFIG.mqtt.payloadOn
-              ],
-              "Info"
-            );
-          } else {
-            logger(
-              [
-                "Motion detected, but it is too bright (",
-                CONFIG.currentIlluminance,
-                "lux ) – no ON sent"
-              ],
-              "Info"
-            );
-          }
-        }
-      }
-    } else {
-      // --- No motion detected ------------------------------------------------
-      if (CONFIG.motionStates[sensorID]) {
-        // Transition from ON -> OFF for this sensor
-        CONFIG.motionStates[sensorID] = false;
-        CONFIG.activeMotionCount = Math.max(
-          0,
-          CONFIG.activeMotionCount - 1
-        );
-
-        logger(
-          [
-            "Motion OFF from",
-            sensorID,
-            "ActiveMotionCount:",
-            CONFIG.activeMotionCount
-          ],
-          "Info"
-        );
-
-        // If no sensor reports motion anymore, we can turn the light off
-        if (CONFIG.activeMotionCount === 0 && CONFIG.mqtt && CONFIG.mqtt.enabled) {
-          MQTT.publish(
-            CONFIG.mqtt.topic,
-            String(CONFIG.mqtt.payloadOff),
-            CONFIG.mqtt.qos,
-            CONFIG.mqtt.retain
-          );
-          logger(
-            [
-              "MQTT OFF sent to",
-              CONFIG.mqtt.topic,
-              "payload:",
-              CONFIG.mqtt.payloadOff
-            ],
-            "Info"
-          );
-        }
-      }
+      let info = CONFIG.illuminanceBySensor[sensorID];
+      let age = info ? Date.now() - info.ts : -1;
+      let darkEnough = !CONFIG.useDarknessThreshold ||
+        (!!info && age >= 0 && age <= CONFIG.illuminanceMaxAgeMs && info.lux <= CONFIG.darknessThreshold);
+      // Every sensor can permit ON. Repeated active reports do not resend an already queued ON.
+      if (darkEnough) setMqttLight(true);
+    } else if (CONFIG.activeMotionCount === 0 && mqttLight.desiredOn === true) {
+      // Do not turn off a target when this motion cycle never requested ON.
+      setMqttLight(false);
     }
-
-    // Small debug info
-    logger(["ActiveMotionCount:", CONFIG.activeMotionCount], "Info");
+    logger(["Motion:", sensorID, motion, "Active:", CONFIG.activeMotionCount], "Info");
   },
 
-  /**
-   * Called when illuminance is reported from the Shelly BLU Motion devices.
-   * @param {Number} illuminance Illuminance in lux.
-   * @param {Object} eventData Object containing all parameters received from the device.
-   */
   illuminanceHandler: function (illuminance, eventData) {
+    let sensorID = eventData.address || eventData.deviceID;
+    if (typeof sensorID !== "string" || typeof illuminance !== "number" || !(illuminance >= 0)) return;
+    CONFIG.illuminanceBySensor[sensorID.toLowerCase()] = { lux: illuminance, ts: Date.now() };
     CONFIG.currentIlluminance = illuminance;
-    logger(["Illuminance:", illuminance, "lux"], "Info");
+    logger(["Illuminance:", sensorID, illuminance, "lux"], "Info");
   },
 };
 /******************* STOP CHANGE HERE *******************/
+
+// Keep only the latest desired command, rather than replaying obsolete transitions.
+// A successful publish means queued, not confirmation of the remote light's state.
+let mqttLight = { desiredOn: false, dirty: true, retryTimer: null, retryGeneration: 0 };
+
+function cancelMqttRetry() {
+  mqttLight.retryGeneration++;
+  if (mqttLight.retryTimer !== null) {
+    Timer.clear(mqttLight.retryTimer);
+    mqttLight.retryTimer = null;
+  }
+}
+
+function flushMqttLight() {
+  if (!CONFIG.mqtt || !CONFIG.mqtt.enabled || !mqttLight.dirty ||
+      mqttLight.desiredOn === null || !MQTT.isConnected()) return;
+  let payload = String(mqttLight.desiredOn ? CONFIG.mqtt.payloadOn : CONFIG.mqtt.payloadOff);
+  let queued = MQTT.publish(CONFIG.mqtt.topic, payload, CONFIG.mqtt.qos, CONFIG.mqtt.retain);
+  if (queued) {
+    mqttLight.dirty = false;
+    cancelMqttRetry();
+    logger(["MQTT command queued:", CONFIG.mqtt.topic, payload], "Info");
+  } else {
+    logger("MQTT command was not queued; will retry", "Error");
+    if (mqttLight.retryTimer === null && MQTT.isConnected()) {
+      let generation = mqttLight.retryGeneration;
+      mqttLight.retryTimer = Timer.set(CONFIG.mqtt.retryIntervalMs, false, function () {
+        if (generation !== mqttLight.retryGeneration) return;
+        mqttLight.retryTimer = null;
+        flushMqttLight();
+      });
+    }
+  }
+}
+
+function setMqttLight(on) {
+  if (mqttLight.desiredOn !== on) {
+    mqttLight.desiredOn = on;
+    mqttLight.dirty = true;
+  }
+  flushMqttLight();
+}
+
+function initMqttLight() {
+  if (!CONFIG.mqtt || !CONFIG.mqtt.enabled) return true;
+  if (typeof CONFIG.mqtt.retryIntervalMs !== "number" ||
+      !(CONFIG.mqtt.retryIntervalMs >= 100 && CONFIG.mqtt.retryIntervalMs <= 2147483647)) {
+    console.log("Error: mqtt.retryIntervalMs must be between 100 and 2147483647 milliseconds");
+    return false;
+  }
+  MQTT.setConnectHandler(function () {
+    if (mqttLight.desiredOn !== null) mqttLight.dirty = true;
+    flushMqttLight();
+  });
+  MQTT.setDisconnectHandler(function () {
+    cancelMqttRetry();
+    if (mqttLight.desiredOn !== null) mqttLight.dirty = true;
+  });
+  // The broker may already be connected before the script registered its handler.
+  flushMqttLight();
+  return true;
+}
 
 let ALLTERCO_MFD_ID_STR = "0ba9";
 let BTHOME_SVC_ID_STR = "fcd2";
@@ -220,14 +168,12 @@ let int24 = 5;
 
 // Logs the provided message with an optional prefix to the console.
 function logger(message, prefix) {
-  // exit if the debug isn't enabled
-  if (!CONFIG.debug) {
+  if (!CONFIG.debug && prefix !== "Error") {
     return;
   }
 
   let finalText = "";
 
-  // if the message is a list, loop over it
   if (Array.isArray(message)) {
     for (let i = 0; i < message.length; i++) {
       finalText = finalText + " " + JSON.stringify(message[i]);
@@ -236,14 +182,12 @@ function logger(message, prefix) {
     finalText = JSON.stringify(message);
   }
 
-  // the prefix must be string
   if (typeof prefix !== "string") {
     prefix = "";
   } else {
     prefix = prefix + ":";
   }
 
-  // log the result
   console.log(prefix, finalText);
 }
 
@@ -263,97 +207,111 @@ function getByteSize(type) {
   if (type === uint8 || type === int8) return 1;
   if (type === uint16 || type === int16) return 2;
   if (type === uint24 || type === int24) return 3;
-  // impossible as advertisements are much smaller
   return 255;
 }
 
-// functions for decoding and unpacking the service data from Shelly BLU devices
+// Functions for decoding and unpacking the service data from Shelly BLU devices
 let BTHomeDecoder = {
   utoi: function (num, bitsz) {
     let mask = 1 << (bitsz - 1);
     return num & mask ? num - (1 << bitsz) : num;
   },
+
   getUInt8: function (buffer) {
     return buffer.at(0);
   },
+
   getInt8: function (buffer) {
     return this.utoi(this.getUInt8(buffer), 8);
   },
+
   getUInt16LE: function (buffer) {
     return 0xffff & ((buffer.at(1) << 8) | buffer.at(0));
   },
+
   getInt16LE: function (buffer) {
     return this.utoi(this.getUInt16LE(buffer), 16);
   },
+
   getUInt24LE: function (buffer) {
     return (
       0x00ffffff & ((buffer.at(2) << 16) | (buffer.at(1) << 8) | buffer.at(0))
     );
   },
+
   getInt24LE: function (buffer) {
     return this.utoi(this.getUInt24LE(buffer), 24);
   },
+
   getBufValue: function (type, buffer) {
     if (buffer.length < getByteSize(type)) return null;
+
     let res = null;
+
     if (type === uint8) res = this.getUInt8(buffer);
     if (type === int8) res = this.getInt8(buffer);
     if (type === uint16) res = this.getUInt16LE(buffer);
     if (type === int16) res = this.getInt16LE(buffer);
     if (type === uint24) res = this.getUInt24LE(buffer);
     if (type === int24) res = this.getInt24LE(buffer);
+
     return res;
   },
 
-  // Unpacks the service data buffer from a Shelly BLU device
   unpack: function (buffer) {
-    // beacons might not provide BTH service data
     if (typeof buffer !== "string" || buffer.length === 0) return null;
+
     let result = {};
     let _dib = buffer.at(0);
+
     result["encryption"] = _dib & 0x1 ? true : false;
     result["BTHome_version"] = _dib >> 5;
+
     if (result["BTHome_version"] !== 2) return null;
-    // can not handle encrypted data
+
     if (result["encryption"]) return result;
+
     buffer = buffer.slice(1);
 
     let _bth;
     let _value;
+
     while (buffer.length > 0) {
       _bth = BTH[buffer.at(0)];
+
       if (typeof _bth === "undefined") {
         logger("unknown type", "BTH");
         break;
       }
+
       buffer = buffer.slice(1);
       _value = this.getBufValue(_bth.t, buffer);
+
       if (_value === null) break;
-      if (typeof _bth.f !== "undefined") _value = _value * _bth.f;
+
+      if (typeof _bth.f !== "undefined") {
+        _value = _value * _bth.f;
+      }
+
       result[_bth.n] = _value;
       buffer = buffer.slice(getByteSize(_bth.t));
     }
+
     return result;
   },
 };
 
 function onReceivedPacket(data) {
-  if (CONFIG._processedMacAddresses !== null) {
-    if (CONFIG._processedMacAddresses.indexOf(data.address) < 0) {
-      logger(
-        ["Received event from", data.address, "outside of the allowed addresses"],
-        "Info"
-      );
+  // Safety net: normally the MAC filter already happened in BLEScanCallback.
+  if (
+    typeof CONFIG._processedMacAddresses !== "undefined" &&
+    CONFIG._processedMacAddresses !== null
+  ) {
+    let addr = data.address ? data.address.toLowerCase() : "";
+
+    if (CONFIG._processedMacAddresses.indexOf(addr) < 0) {
       return;
     }
-  }
-
-  if (
-    typeof CONFIG.motionHandler === "function" &&
-    typeof data.motion !== "undefined"
-  ) {
-    CONFIG.motionHandler(data.motion === 1, data);
-    logger("Motion handler called", "Info");
   }
 
   if (
@@ -361,7 +319,13 @@ function onReceivedPacket(data) {
     typeof data.illuminance !== "undefined"
   ) {
     CONFIG.illuminanceHandler(data.illuminance, data);
-    logger("Illuminance handler called", "Info");
+  }
+
+  if (
+    typeof CONFIG.motionHandler === "function" &&
+    typeof data.motion !== "undefined"
+  ) {
+    CONFIG.motionHandler(data.motion === 1, data);
   }
 
   if (typeof CONFIG.onStatusUpdate === "function") {
@@ -370,20 +334,36 @@ function onReceivedPacket(data) {
   }
 }
 
-// saving the id of the last packet, this is used to filter the duplicated packets
-let lastPacketId = 0x100;
+// Duplicate packet filter per MAC address.
+// Important for multiple BLU sensors because different sensors may use the same pid.
+let lastPacketIdByAddress = {};
 
 // Callback for the BLE scanner object
 function BLEScanCallback(event, result) {
-  // exit if not a result of a scan
   if (event !== BLE.Scanner.SCAN_RESULT) {
     return;
   }
 
-  // exit if service_data member is missing
+  if (!result || typeof result.addr !== "string") {
+    return;
+  }
+
+  let addr = result.addr.toLowerCase();
+
+  // Important optimization:
+  // Filter allowed MACs before decoding BTHome service_data.
+  // This avoids CPU/log load from unrelated BLU/BTHome devices.
   if (
-    typeof result.service_data === "undefined" ||
-    typeof result.service_data[BTHOME_SVC_ID_STR] === "undefined"
+    typeof CONFIG._processedMacAddresses !== "undefined" &&
+    CONFIG._processedMacAddresses !== null &&
+    CONFIG._processedMacAddresses.indexOf(addr) < 0
+  ) {
+    return;
+  }
+
+  if (
+    !result.service_data ||
+    typeof result.service_data[BTHOME_SVC_ID_STR] !== "string"
   ) {
     return;
   }
@@ -392,83 +372,74 @@ function BLEScanCallback(event, result) {
     result.service_data[BTHOME_SVC_ID_STR]
   );
 
-  // exit if unpacked data is null or the device is encrypted
   if (
     unpackedData === null ||
     typeof unpackedData === "undefined" ||
     unpackedData["encryption"]
   ) {
-    logger("Encrypted devices are not supported", "Error");
     return;
   }
 
-  // exit if the event is duplicated
-  if (lastPacketId === unpackedData.pid) {
-    return;
+  // Ignore only identical advertisements, within a short window per sensor.
+  // Reused IDs after a reboot, changed payloads and clock corrections remain valid.
+  if (typeof unpackedData.pid !== "undefined") {
+    let last = lastPacketIdByAddress[addr];
+    let now = Date.now();
+    let payload = result.service_data[BTHOME_SVC_ID_STR];
+    if (last && last.pid === unpackedData.pid && last.payload === payload &&
+        now - last.ts >= 0 && now - last.ts < 5000) return;
+    lastPacketIdByAddress[addr] = { pid: unpackedData.pid, payload: payload, ts: now };
   }
-
-  lastPacketId = unpackedData.pid;
 
   unpackedData.rssi = result.rssi;
-  unpackedData.address = result.addr;
+  unpackedData.address = addr;
 
   onReceivedPacket(unpackedData);
 }
 
 // Initializes the script and performs the necessary checks and configurations
 function init() {
-  // exit if can't find the config
   if (typeof CONFIG === "undefined") {
     console.log("Error: Undefined config");
     return;
   }
 
-  // get the config of ble component
+  // Establish the display's startup state even if BLE cannot start.
+  if (!initMqttLight()) return;
   let BLEConfig = Shelly.getComponentConfig("ble");
 
-  // exit if the BLE isn't enabled
-  if (!BLEConfig.enable) {
+  if (BLEConfig && BLEConfig.enable === false) {
     console.log(
       "Error: The Bluetooth is not enabled, please enable it from settings"
     );
     return;
   }
 
-  // check if the scanner is already running
-  if (BLE.Scanner.isRunning()) {
-    console.log(
-      "Info: The BLE gateway is running, the BLE scan configuration is managed by the device"
-    );
-  } else {
-    // start the scanner
-    let bleScanner = BLE.Scanner.Start({
-      duration_ms: BLE.Scanner.INFINITE_SCAN,
-      active: CONFIG.active,
-    });
-
-    if (!bleScanner) {
-      console.log("Error: Can not start new scanner");
-    }
-  }
-
-  if (
-    typeof CONFIG.allowedMacAddresses !== "undefined"
-  ) {
+  // Prepare allowed MAC addresses before subscribing to the BLE scanner.
+  if (typeof CONFIG.allowedMacAddresses !== "undefined") {
     if (CONFIG.allowedMacAddresses !== null) {
-      // Process configured MAC addresses:
-      //  - convert all to lower case
-      //  - remove duplicates
       CONFIG._processedMacAddresses =
         CONFIG.allowedMacAddresses
-          .map(function (mac) { return mac.toLowerCase(); })
-          .filter(function (value, index, array) { return array.indexOf(value) === index; });
+          .map(function (mac) {
+            return mac.toLowerCase();
+          })
+          .filter(function (value, index, array) {
+            return array.indexOf(value) === index;
+          });
     } else {
       CONFIG._processedMacAddresses = null;
     }
+  } else {
+    CONFIG._processedMacAddresses = null;
   }
 
-  // subscribe a callback to BLE scanner
-  BLE.Scanner.Subscribe(BLEScanCallback);
+  BLE.Scanner.subscribe(BLEScanCallback);
+  // Each script must request its own scan, including when another scan is active.
+  let scan = BLE.Scanner.start({
+    duration_ms: BLE.Scanner.INFINITE_SCAN,
+    active: CONFIG.active
+  });
+  if (!scan) console.log("Error: Cannot start BLE scanner");
 }
 
 init();
