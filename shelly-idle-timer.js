@@ -72,29 +72,39 @@ function logger(message, prefix) {
   console.log(prefix, finalText);
 }
 
+function onIdleSwitchOff(result, code, message, power) {
+  if (code !== 0) {
+    logger('Switch.Set failed: ' + message, 'Error');
+    return;
+  }
+  logger('Switched off due to active power of ' + power + ' < ' + CONFIG.POWER_THRESHOLD + ' Watts.', 'startTimer');
+  logger('Switch turned OFF by idle timer.', 'action');
+}
+
+function checkIdleBeforeSwitchOff(result, code) {
+  if (code !== 0 || !result) {
+    logger('Cannot read switch status on idle timeout.', 'Error');
+    return;
+  }
+  if (result.output === true && result.apower < CONFIG.POWER_THRESHOLD) {
+    Shelly.call('Switch.Set', { id: CONFIG.SWITCH_ID, on: false }, onIdleSwitchOff, result.apower);
+  } else {
+    logger('No action taken. Power: ' + result.apower + ' W, Switch ON: ' + result.output, 'startTimer');
+  }
+}
+
+function onIdleTimerExpired() {
+  clearTimer();
+  Shelly.call('Switch.GetStatus', { id: CONFIG.SWITCH_ID }, checkIdleBeforeSwitchOff);
+}
+
 function startTimer() {
   if (timerHandle !== undefined) {
     logger('Timer was already started.', 'startTimer');
     return;
   }
 
-  timerHandle = Timer.set(CONFIG.IDLE_TIMEOUT * 60 * 1000, false, function () {
-    clearTimer();
-
-    Shelly.call('Switch.GetStatus', { id: CONFIG.SWITCH_ID }, function (result) {
-      if (result.output === true && result.apower < CONFIG.POWER_THRESHOLD) {
-        Shelly.call('Switch.set', { id: CONFIG.SWITCH_ID, on: false }, function () {
-          logger(
-            'Switched off due to active power of ' + result.apower + ' < ' + CONFIG.POWER_THRESHOLD + ' Watts.',
-            'startTimer'
-          );
-          logger('Switch turned OFF by idle timer.', 'action');
-        });
-      } else {
-        logger('No action taken. Power: ' + result.apower + ' W, Switch ON: ' + result.output, 'startTimer');
-      }
-    });
-  });
+  timerHandle = Timer.set(CONFIG.IDLE_TIMEOUT * 60 * 1000, false, onIdleTimerExpired);
 
   Shelly.call('Switch.GetStatus', { id: CONFIG.SWITCH_ID }, function (status) {
     logger('Timer was started. Current power: ' + status.apower + ' W', 'startTimer');

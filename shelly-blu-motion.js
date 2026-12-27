@@ -88,9 +88,17 @@ function isMotionCommand(source, output) {
   return false;
 }
 
+// Avoid optional array methods; use indexed access and pop for compatibility.
+function removeMotionChangeAt(index) {
+  for (let i = index; i < motionControl.expectedChanges.length - 1; i++) {
+    motionControl.expectedChanges[i] = motionControl.expectedChanges[i + 1];
+  }
+  motionControl.expectedChanges.pop();
+}
+
 function forgetMotionChange(change) {
   let index = motionControl.expectedChanges.indexOf(change);
-  if (index >= 0) motionControl.expectedChanges.splice(index, 1);
+  if (index >= 0) removeMotionChangeAt(index);
 }
 
 function motionSwitchStatus(event) {
@@ -106,7 +114,7 @@ function motionSwitchStatus(event) {
     // Notifications may arrive after an RPC callback already queued the opposite state.
     for (let i = 0; i < motionControl.expectedChanges.length; i++) {
       if (motionControl.expectedChanges[i].on === output) {
-        motionControl.expectedChanges.splice(i, 1);
+        removeMotionChangeAt(i);
         break;
       }
     }
@@ -146,7 +154,7 @@ function reconcileMotionLight() {
   let change = { on: on };
   motionControl.expectedChanges.push(change);
   // Bound memory if a firmware suppresses notifications for unchanged outputs.
-  if (motionControl.expectedChanges.length > 8) motionControl.expectedChanges.shift();
+  if (motionControl.expectedChanges.length > 8) removeMotionChangeAt(0);
   motionControl.automaticOn = on;
   Shelly.call("Switch.Set", { id: CONFIG.switchId, on: on }, function (result, code, message) {
     motionControl.pending = false;

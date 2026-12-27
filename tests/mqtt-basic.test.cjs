@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
+const { applyShellyCompatibility } = require('./helpers/shelly-compat.cjs');
 
 function device(options = {}) {
   let now = 100000;
@@ -56,7 +57,7 @@ function device(options = {}) {
       },
     },
   });
-  vm.runInContext('String.prototype.at = function(i) { return this.charCodeAt(i); };', context);
+  applyShellyCompatibility(context);
   let source = fs.readFileSync(path.join(__dirname, '..', 'shelly-mqtt-basic.js'), 'utf8');
   source = source.replace('\ninit();', '\nconfigure(CONFIG);\ninit();');
   vm.runInContext(source + '\nglobalThis.state = mqttLight;', context);

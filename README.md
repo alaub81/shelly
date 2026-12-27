@@ -129,6 +129,27 @@ Run the controller, BLE and MQTT simulation tests with
 `node --test tests/*.test.cjs`. These tests mock Shelly APIs; verify the
 chosen script on a device with its actual input mode and firmware as well.
 
+The tests apply a conservative interpreter profile from
+`tests/helpers/shelly-compat.cjs`: array `shift`/`unshift`/`splice`, selected
+string/object convenience methods, numeric parsing/checking helpers, and
+inverse-trigonometric Math functions are intentionally unavailable. The solar
+calculation uses basic sin/cos/sqrt operations instead. This catches accidental
+dependencies that ordinary Node.js tests would otherwise allow.
+
+Coverage includes the WS90 debug/schema paths, repeated wind fields, the full
+Homie announcement, a full persisted 128-entry rain buffer, delayed KVS writes,
+idle-timer expiry and, when the local thermostat script is present, its virtual
+component callbacks. The idle timeout
+uses named callbacks to avoid deep anonymous callback nesting. The thermostat
+still requires the Virtual API and its preconfigured components on the device.
+
+This profile is not a full firmware emulator or a promise of compatibility with
+every firmware version. Shelly implements a subset of JavaScript and device
+APIs vary by model/firmware. References:
+[Shelly language reference](https://shelly-api-docs.shelly.cloud/gen2/Scripts/LanguageReference/),
+[documented basic Math API](https://shelly-api-docs.shelly.cloud/gen2/0.14/Scripts/ShellyScriptLanguageFeatures/#math-api),
+[Virtual Components API](https://shelly-api-docs.shelly.cloud/gen2/Scripts/APIs/Virtual/).
+
 ## `shelly-idle-timer.js`
 
 This Shelly script, `shelly-idle-timer.js`, is designed to monitor the power consumption of a specified switchID on a Shelly device. It turns off the switch automatically after a specified idle time if the power remains below a set threshold, helping save energy by turning off devices that are not actively in use.

@@ -19,19 +19,23 @@ var DEBUG_HDR_RAW   = false;   // hdr/raw mit veröffentlichen (debug)
 
 //////////////// HELPERS //////////////////
 function macNoColonLower(m){ var s=(m||"").toLowerCase(); return s.split(":").join(""); }
-function hexOf(bytes){ var s="",i,h; for(i=0;i<bytes.length;i++){ h=(bytes[i]&255).toString(16); if(h.length<2) h="0"+h; s+=h; } return s; }
+function hexByte(value){
+  var digits="0123456789abcdef", v=value&255;
+  return digits.slice(v>>4,(v>>4)+1)+digits.slice(v&15,(v&15)+1);
+}
+function hexOf(bytes){ var s=""; for(var i=0;i<bytes.length;i++) s+=hexByte(bytes[i]); return s; }
 function bytesFromBinaryString(str){ if(!str) return null; var out=[],i; for(i=0;i<str.length;i++) out.push(str.charCodeAt(i)&255); return out; }
 function bytesFromHexString(str){
   if(!str) return null; var s="",i,c;
   for(i=0;i<str.length;i++){ c=str[i]; if(c!==" "&&c!=="\n"&&c!=="\r"&&c!=="\t") s+=c; }
   if(s.length%2!==0) return null;
-  var out=[]; for(i=0;i<s.length;i+=2){ var b=parseInt(s.substr(i,2),16); if(isNaN(b)) return null; out.push(b&255); }
+  var out=[]; for(i=0;i<s.length;i+=2){ var hi="0123456789abcdef".indexOf(s.slice(i,i+1).toLowerCase()); var lo="0123456789abcdef".indexOf(s.slice(i+1,i+2).toLowerCase()); if(hi<0||lo<0) return null; var b=hi*16+lo; out.push(b&255); }
   return out;
 }
 function bytesFromBase64(b64){
   if(!b64) return null; var tbl="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   var out=[],bits=0,val=0,i,c,p;
-  for(i=0;i<b64.length;i++){ c=b64.charAt(i); if(c==="=") break; p=tbl.indexOf(c); if(p<0) continue;
+  for(i=0;i<b64.length;i++){ c=b64.slice(i,i+1); if(c==="=") break; p=tbl.indexOf(c); if(p<0) continue;
     val=(val<<6)|p; bits+=6; if(bits>=8){ bits-=8; out.push((val>>bits)&255); } }
   return out;
 }
@@ -86,7 +90,7 @@ function parseBTHome(buf){
     i+=def.len;
     if(def.s){ var bits=8*def.len, sign=1<<(bits-1); if(v&sign) v=v-(1<<bits); }
     var val=v*def.f;
-    if(out.hasOwnProperty(def.n)){
+    if(out[def.n]!==undefined){
       if(out[def.n] && out[def.n].length!==undefined && typeof out[def.n][0]==="number") out[def.n].push(val);
       else out[def.n]=[out[def.n], val];
     } else out[def.n]=val;
@@ -135,7 +139,7 @@ BLE.Scanner.subscribe(function (ev,res){
   if (PUBLISH_SCHEMA && data._ids){
     var now = (Date.now()/1000)|0, i;
     for (i=0;i<data._ids.length;i++){
-      var idHex = (data._ids[i]&255).toString(16); if(idHex.length<2) idHex="0"+idHex;
+      var idHex = hexByte(data._ids[i]); if(idHex.length<2) idHex="0"+idHex;
       seen_ids[idHex] = (seen_ids[idHex]||0)+1;
     }
   }

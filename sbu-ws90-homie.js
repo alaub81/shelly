@@ -121,18 +121,22 @@ function pub(topic, payload, retain){ MQTT.publish(topic, String(payload), QOS, 
 function pubMeta(topic, payload){ MQTT.publish(topic, String(payload), 0, true); }           // QoS0 retained ($-Metas)
 
 // Bytes/Parsing
-function hexOf(bytes){ var s="",i,h; for(i=0;i<bytes.length;i++){ h=(bytes[i]&255).toString(16); if(h.length<2) h="0"+h; s+=h; } return s; }
+function hexByte(value){
+  var digits="0123456789abcdef", v=value&255;
+  return digits.slice(v>>4,(v>>4)+1)+digits.slice(v&15,(v&15)+1);
+}
+function hexOf(bytes){ var s=""; for(var i=0;i<bytes.length;i++) s+=hexByte(bytes[i]); return s; }
 function bytesFromBinaryString(str){ if(!str) return null; var out=[],i; for(i=0;i<str.length;i++) out.push(str.charCodeAt(i)&255); return out; }
 function bytesFromHexString(str){
   if(!str) return null; var s="",i,c; for(i=0;i<str.length;i++){ c=str[i]; if(c!==" "&&c!=="\n"&&c!=="\r"&&c!=="\t") s+=c; }
   if(s.length%2!==0) return null; var out=[],b;
-  for(i=0;i<s.length;i+=2){ b=parseInt(s.substr(i,2),16); if(isNaN(b)) return null; out.push(b&255); }
+  for(i=0;i<s.length;i+=2){ var hi="0123456789abcdef".indexOf(s.slice(i,i+1).toLowerCase()); var lo="0123456789abcdef".indexOf(s.slice(i+1,i+2).toLowerCase()); if(hi<0||lo<0) return null; b=hi*16+lo; out.push(b&255); }
   return out;
 }
 function bytesFromBase64(b64){
   if(!b64) return null; var tbl="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   var out=[],bits=0,val=0,i,c,p;
-  for(i=0;i<b64.length;i++){ c=b64.charAt(i); if(c==="=") break; p=tbl.indexOf(c); if(p<0) continue;
+  for(i=0;i<b64.length;i++){ c=b64.slice(i,i+1); if(c==="=") break; p=tbl.indexOf(c); if(p<0) continue;
     val=(val<<6)|p; bits+=6; if(bits>=8){ bits-=8; out.push((val>>bits)&255); } }
   return out;
 }
@@ -185,7 +189,7 @@ function windLabelDE(deg){
 
   if (WIND_DIR_INVERT_CCW) d = (360 - d);
 
-  var user = parseFloat(WIND_DIR_USER_DEG);
+  var user = Number(WIND_DIR_USER_DEG);
   if (!(user >= -360 && user <= 360)) user = 0;
 
   if (WIND_DIR_BASELINE_FLIP_180) d += 180; // nur wenn wirklich nötig
@@ -282,7 +286,7 @@ function parseBTHome(buf){
     i+=def.len;
     if(def.s){ var bits=8*def.len, sign=1<<(bits-1); if(v&sign) v=v-(1<<bits); }
     var val=v*def.f;
-    if(out.hasOwnProperty(def.n)){
+    if(out[def.n]!==undefined){
       if(out[def.n] && out[def.n].length!==undefined && typeof out[def.n][0]==="number") out[def.n].push(val);
       else out[def.n]=[out[def.n], val];
     } else out[def.n]=val;
@@ -565,7 +569,7 @@ BLE.Scanner.subscribe(function (ev,res){
       dev._bootPrecip = cur;
     } else {
       // First sample after loading? Then just initialise – no delta, no bucket.
-      if (rr.last == null || typeof rr.last !== "number" || !isFinite(rr.last)) {
+      if (rr.last == null || typeof rr.last !== "number" || !(rr.last - rr.last === 0)) {
         rr.last = cur;
         delta = 0;
       } else {
@@ -578,7 +582,10 @@ BLE.Scanner.subscribe(function (ev,res){
         if (start !== rr.bucketStart) {
           rr.bucketStart = start;
           rr.buckets.push({ t:start, mm:0 });
-          if (rr.buckets.length > 128) rr.buckets.shift();
+          if (rr.buckets.length > 128) {
+            for (var ri=1; ri<rr.buckets.length; ri++) rr.buckets[ri-1]=rr.buckets[ri];
+            rr.buckets.pop();
+          }
         }
         if (rr.buckets.length === 0) {
           rr.bucketStart = start;

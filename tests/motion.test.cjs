@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
 const path = require('node:path');
+const { applyShellyCompatibility } = require('./helpers/shelly-compat.cjs');
 
 const files = [
   'shelly-blu-motion.js',
@@ -61,8 +62,7 @@ function device(file, options = {}) {
       start: () => { scans++; return {}; },
     } },
   });
-  // Shelly's binary strings expose numeric bytes through String.at().
-  vm.runInContext('String.prototype.at = function(i) { return this.charCodeAt(i); };', context);
+  applyShellyCompatibility(context);
   let source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
   if (options.timeout !== undefined) {
     source = source.replace('manualOnTimeoutSec: 180,', `manualOnTimeoutSec: ${options.timeout},`);
@@ -90,7 +90,7 @@ function device(file, options = {}) {
     bytes.push(0x05, value & 255, (value >> 8) & 255, (value >> 16) & 255, 0x21, on ? 1 : 0);
     scanner(2, { addr: sensor, service_data: { fcd2: String.fromCharCode(...bytes) } });
   }
-  function finish({ error = 0, callbackFirst = false, source = 'script:7' } = {}) {
+  function finish({ error = 0, callbackFirst = false, source = 'script:7', notifyChange = true } = {}) {
     assert.ok(pending.length, 'expected pending relay command');
     const command = pending.shift();
     if (error) { command.callback(null, error, 'simulated failure'); return; }
@@ -99,7 +99,7 @@ function device(file, options = {}) {
     status.source = source;
     const delta = { ...status };
     if (callbackFirst) command.callback({ was_on: wasOn }, 0);
-    notify(delta);
+    if (notifyChange) notify(delta);
     if (!callbackFirst) command.callback({ was_on: wasOn }, 0);
   }
   function flush() {
@@ -129,6 +129,24 @@ function device(file, options = {}) {
 }
 
 for (const file of files) {
+  test(`${file}: long-running switching without status notifications keeps the queue bounded`, () => {
+    const d = device(file);
+    for (let cycle = 0; cycle < 40; cycle++) {
+      d.motion('aa', true); d.finish({ notifyChange: false });
+      assert.equal(d.status.output, true);
+      d.motion('aa', false); d.finish({ notifyChange: false });
+      assert.equal(d.status.output, false);
+      assert.ok(d.control.expectedChanges.length <= 8);
+    }
+    assert.equal(d.commands.length, 80);
+    assert.equal(d.control.expectedChanges.length, 8);
+    const before = Array.from(d.control.expectedChanges);
+    // A delayed OFF notification removes its first matching entry, preserving order.
+    d.notify({ output: false, source: 'script:7' });
+    const expected = before.filter((_, index) => index !== 1);
+    assert.deepEqual(Array.from(d.control.expectedChanges), expected);
+  });
+
   test(`${file}: manual OFF blocks a second sensor; manual ON resumes until both sensors clear`, () => {
     for (const endOrder of [['aa', 'bb'], ['bb', 'aa']]) {
       // Exercise darknight's actual solar gate instead of the usual stub.

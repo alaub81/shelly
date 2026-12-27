@@ -126,9 +126,17 @@ function isMotionCommand(source, output) {
   return false;
 }
 
+// Avoid optional array methods; use indexed access and pop for compatibility.
+function removeMotionChangeAt(index) {
+  for (let i = index; i < motionControl.expectedChanges.length - 1; i++) {
+    motionControl.expectedChanges[i] = motionControl.expectedChanges[i + 1];
+  }
+  motionControl.expectedChanges.pop();
+}
+
 function forgetMotionChange(change) {
   let index = motionControl.expectedChanges.indexOf(change);
-  if (index >= 0) motionControl.expectedChanges.splice(index, 1);
+  if (index >= 0) removeMotionChangeAt(index);
 }
 
 function motionSwitchStatus(event) {
@@ -144,7 +152,7 @@ function motionSwitchStatus(event) {
     // Notifications may arrive after an RPC callback already queued the opposite state.
     for (let i = 0; i < motionControl.expectedChanges.length; i++) {
       if (motionControl.expectedChanges[i].on === output) {
-        motionControl.expectedChanges.splice(i, 1);
+        removeMotionChangeAt(i);
         break;
       }
     }
@@ -184,7 +192,7 @@ function reconcileMotionLight() {
   let change = { on: on };
   motionControl.expectedChanges.push(change);
   // Bound memory if a firmware suppresses notifications for unchanged outputs.
-  if (motionControl.expectedChanges.length > 8) motionControl.expectedChanges.shift();
+  if (motionControl.expectedChanges.length > 8) removeMotionChangeAt(0);
   motionControl.automaticOn = on;
   Shelly.call("Switch.Set", { id: CONFIG.switchId, on: on }, function (result, code, message) {
     motionControl.pending = false;
@@ -249,7 +257,7 @@ function initMotionControl() {
 // https://gml.noaa.gov/grad/solcalc/calcdetails.html
 // https://gml.noaa.gov/grad/solcalc/solareqns.PDF
 // East longitudes are positive. All times are absolute UTC instants.
-let SOLAR_RAD = Math.PI / 180;
+let SOLAR_RAD = 3.141592653589793 / 180;
 let solarCache = { day: null, latitude: null, longitude: null };
 
 function solarParameters(unixSeconds) {
@@ -263,15 +271,17 @@ function solarParameters(unixSeconds) {
   let apparentLongitude = meanLongitude + (center - 0.00569 - 0.00478 * Math.sin(omega)) * SOLAR_RAD;
   let obliquity = (23 + (26 + (21.448 - t * (46.815 + t * (0.00059 - 0.001813 * t))) / 60) / 60 +
     0.00256 * Math.cos(omega)) * SOLAR_RAD;
-  let y = Math.tan(obliquity / 2);
+  let y = Math.sin(obliquity / 2) / Math.cos(obliquity / 2);
   y = y * y;
   let equationTime = 4 / SOLAR_RAD * (y * Math.sin(2 * meanLongitude) -
     2 * eccentricity * Math.sin(anomaly) +
     4 * eccentricity * y * Math.sin(anomaly) * Math.cos(2 * meanLongitude) -
     0.5 * y * y * Math.sin(4 * meanLongitude) -
     1.25 * eccentricity * eccentricity * Math.sin(2 * anomaly));
+  let sinDeclination = Math.sin(obliquity) * Math.sin(apparentLongitude);
   return {
-    declination: Math.asin(Math.sin(obliquity) * Math.sin(apparentLongitude)),
+    sinDeclination: sinDeclination,
+    cosDeclination: Math.sqrt(1 - sinDeclination * sinDeclination),
     equationTime: equationTime
   };
 }
@@ -280,8 +290,20 @@ function solarAltitudeSin(unixSeconds, latitude, longitude) {
   let parameters = solarParameters(unixSeconds);
   let hourAngle = ((unixSeconds % 86400) / 240 + parameters.equationTime / 4 + longitude - 180) * SOLAR_RAD;
   let lat = latitude * SOLAR_RAD;
-  return Math.sin(lat) * Math.sin(parameters.declination) +
-    Math.cos(lat) * Math.cos(parameters.declination) * Math.cos(hourAngle);
+  return Math.sin(lat) * parameters.sinDeclination +
+    Math.cos(lat) * parameters.cosDeclination * Math.cos(hourAngle);
+}
+
+// Inverse cosine via bounded bisection; avoids optional inverse-trigonometric APIs.
+function solarHourAngle(cosine) {
+  let low = 0;
+  let high = 3.141592653589793;
+  for (let i = 0; i < 32; i++) {
+    let mid = (low + high) / 2;
+    if (Math.cos(mid) > cosine) low = mid;
+    else high = mid;
+  }
+  return (low + high) / 2;
 }
 
 function calculateSolarEvent(noon, latitude, direction) {
@@ -290,11 +312,11 @@ function calculateSolarEvent(noon, latitude, direction) {
   // Refine declination/equation of time at the event rather than just at noon.
   for (let i = 0; i < 3; i++) {
     let parameters = solarParameters(time);
-    let cosHourAngle = (Math.sin(-0.833 * SOLAR_RAD) - Math.sin(lat) * Math.sin(parameters.declination)) /
-      (Math.cos(lat) * Math.cos(parameters.declination));
+    let cosHourAngle = (Math.sin(-0.833 * SOLAR_RAD) - Math.sin(lat) * parameters.sinDeclination) /
+      (Math.cos(lat) * parameters.cosDeclination);
     if (cosHourAngle > 1) return { time: null, condition: "polarNight" };
     if (cosHourAngle < -1) return { time: null, condition: "polarDay" };
-    time = noon - parameters.equationTime * 60 + direction * Math.acos(cosHourAngle) / SOLAR_RAD * 240;
+    time = noon - parameters.equationTime * 60 + direction * solarHourAngle(cosHourAngle) / SOLAR_RAD * 240;
   }
   return { time: time, condition: "normal" };
 }
